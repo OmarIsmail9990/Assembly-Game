@@ -1,228 +1,233 @@
 ; ============================================================
-; level.asm -- the tile map, drawing it, and asking about tiles
+; level.asm -- the map, drawing it, asking about tiles, the camera
 ;
-; The level is a grid of 16x16 tiles (60 columns x 12 rows = three
-; screens wide). It is stored as readable text, one character per tile:
+; The level is text, one character per 16x16 tile:
+;     .  air         #  ground (solid)     B  floating island (solid)
+;     T  flag top    F  flag pole          (touch either to win)
 ;
-;     .   empty air
-;     #   ground block   (solid)
-;     B   brick block    (solid)
-;     T   top of the goal flag pole, with the flag  (not solid)
-;     F   body of the goal flag pole                (not solid)
-;
-; Touching a T or F tile wins the level (see check_goal in items.asm).
-; Edit the rows in level_map below to build your own level.
-; All positions in here are WORLD pixels (0 .. WORLD_W-1). Only
-; draw_level converts them to screen positions, using camera_x.
+; Positions are WORLD pixels (0 .. 959). The camera decides which
+; part of the world is on screen:   screen x = world x - camera_x
 ; ============================================================
 
-; ---------- draw_level: paint the tiles that are on screen ----------
-; Only the ~21 columns the camera can see are drawn, not all 60.
-; All registers are preserved.
-draw_level:
-        pusha
+level_map:
+        db "............................................................"
+        db "............................................................"
+        db "..........................................................T."
+        db "..........................................................F."
+        db "..........................................................F."
+        db "..........................BBBB............................F."
+        db "..........................................................F."
+        db ".......................................................#####"
+        db "..................BBBBB.................##...BBB......######"
+        db "..................................##....##...........#######"
+        db "............##....................##....##..........########"
+        db "############################################################"
 
-        ; first visible column = camera_x / 16
-        mov     ax, [camera_x]
-        shr     ax, 4
-        mov     [dl_first], ax
-        ; last column (exclusive) = first + 21, but never past the map
-        add     ax, SCREEN_W / TILE_SIZE + 1
-        cmp     ax, LEVEL_W
-        jbe     .last_ok
-        mov     ax, LEVEL_W
-.last_ok:
-        mov     [dl_last], ax
+%if $ - level_map != LEVEL_W * LEVEL_H
+%error "every row of level_map must have LEVEL_W characters"
+%endif
 
-        mov     word [dl_row], 0
-.row_loop:
-        mov     ax, [dl_first]
-        mov     [dl_col], ax
-.col_loop:
-        ; read the tile character: index = row * LEVEL_W + col
-        mov     ax, [dl_row]
-        mov     bx, LEVEL_W
-        mul     bx
-        add     ax, [dl_col]
-        mov     di, ax
-        mov     al, [level_map + di]
-
-        ; screen position of this tile's top-left corner
-        mov     bx, [dl_row]
-        shl     bx, 4                   ; y = row * 16
-        mov     di, [dl_col]
-        shl     di, 4                   ; world x = col * 16
-        sub     di, [camera_x]          ; screen x (may be partly off-screen;
-                                        ; fill_rect clips it). Kept in DI.
-
-        cmp     al, '#'
-        je      .ground
-        cmp     al, 'B'
-        je      .brick
-        cmp     al, 'F'
-        je      .pole
-        cmp     al, 'T'
-        je      .flag_top
-        jmp     .next                   ; '.' (or anything else): draw nothing
-
-.ground:                                ; brown block with a grass top
-        mov     ax, di
-        mov     cx, TILE_SIZE
-        mov     dx, TILE_SIZE
-        mov     si, COL_DIRT
-        call    fill_rect
-        mov     dx, 4
-        mov     si, COL_GRASS
-        call    fill_rect               ; AX, BX, CX are still x, y, 16
-        jmp     .next
-
-.brick:                                 ; black outline, red fill inside
-        mov     ax, di
-        mov     cx, TILE_SIZE
-        mov     dx, TILE_SIZE
-        mov     si, COL_EDGE
-        call    fill_rect
-        inc     ax
-        inc     bx
-        mov     cx, TILE_SIZE - 2
-        mov     dx, TILE_SIZE - 2
-        mov     si, COL_BRICK
-        call    fill_rect
-        jmp     .next
-
-.pole:                                  ; just a piece of the pole
-        mov     ax, di
-        call    draw_pole_tile
-        jmp     .next
-
-.flag_top:                              ; pole piece plus the flag
-        mov     ax, di
-        call    draw_pole_tile
-        add     ax, 9                   ; flag hangs to the right of the pole
-        add     bx, 2
-        mov     cx, 7
-        mov     dx, 6
-        mov     si, COL_FLAG
-        call    fill_rect
-
-.next:
-        inc     word [dl_col]
-        mov     ax, [dl_col]
-        cmp     ax, [dl_last]
-        jb      .col_loop
-        inc     word [dl_row]
-        cmp     word [dl_row], LEVEL_H
-        jb      .row_loop
-
-        ; The map is 192 pixels tall, the screen is 200: fill the leftover strip
-        xor     ax, ax
-        mov     bx, LEVEL_H * TILE_SIZE
-        mov     cx, SCREEN_W
-        mov     dx, SCREEN_H - LEVEL_H * TILE_SIZE
-        mov     si, COL_DIRT
-        call    fill_rect
-        popa
-        ret
-
-; draw_pole_tile: a 2-pixel-wide gray pole through the middle of a tile
-; In: AX = tile screen x, BX = tile y.  AX and BX are preserved.
-draw_pole_tile:
-        push    ax
-        push    cx
-        push    dx
-        push    si
-        add     ax, 7
-        mov     cx, 2
-        mov     dx, TILE_SIZE
-        mov     si, COL_POLE
-        call    fill_rect
-        pop     si
-        pop     dx
-        pop     cx
-        pop     ax
-        ret
-
-; ---------- get_tile: which tile character is at world pixel (AX, BX)? ----------
-; In:  AX = world x, BX = world y (signed: they may be outside the map)
-; Out: AL = the tile character.  AX is destroyed; everything else preserved.
-;
-; Rules for points outside the map:
-;   left of / right of the world -> '#'  (invisible walls)
-;   below the map                -> '#'
-;   above the top of the screen  -> '.'  (you may jump out of the top)
-get_tile:
+; tile_at: AL = the tile at world pixel (AX, BX). Keeps everything but AX.
+; Outside the map: walls on the left, right and bottom, air above.
+tile_at:
         push    bx
-        push    dx
         push    si
-
-        cmp     ax, 0
-        jl      .wall
-        cmp     ax, WORLD_W
-        jge     .wall
-        cmp     bx, 0
-        jl      .sky
-        cmp     bx, LEVEL_H * TILE_SIZE
-        jge     .wall
-
-        shr     ax, 4                   ; AX = column
-        shr     bx, 4                   ; BX = row
-        mov     si, ax                  ; SI = column
-        mov     ax, bx
-        mov     bx, LEVEL_W
-        mul     bx                      ; AX = row * LEVEL_W
-        add     si, ax                  ; SI = row * LEVEL_W + column
-        mov     al, [level_map + si]
-        jmp     .out
-.wall:
+        mov     si, ax
         mov     al, '#'
-        jmp     .out
-.sky:
+        cmp     si, WORLD_W             ; unsigned, so negative x fails too
+        jae     .done
+        cmp     bx, 0
+        jl      .air
+        cmp     bx, LEVEL_H * TILE
+        jge     .done
+        shr     si, 4                   ; SI = column
+        shr     bx, 4                   ; BX = row
+        imul    bx, bx, LEVEL_W
+        mov     al, [level_map + bx + si]
+        jmp     .done
+.air:
         mov     al, '.'
-.out:
+.done:
         pop     si
-        pop     dx
         pop     bx
         ret
 
-; ---------- is_solid: is the WORLD pixel (AX, BX) inside a solid tile? ----------
-; Out: carry flag SET = solid, CLEAR = air.  All registers preserved.
-; Only '#' and 'B' are solid, so you can walk through the flag pole.
+; is_solid: carry set if world pixel (AX, BX) is ground or brick.
+; Keeps all registers.
 is_solid:
         push    ax
-        call    get_tile
+        call    tile_at
         cmp     al, '#'
-        je      .solid
+        je      .yes
         cmp     al, 'B'
-        je      .solid
+        je      .yes
+        pop     ax
         clc
-        jmp     .out
-.solid:
+        ret
+.yes:
+        pop     ax
         stc
-.out:
-        pop     ax                      ; POP does not change the carry flag
+        ret
+
+; box_solid: carry set if a 16x16 box at (AX, BX) overlaps a solid tile.
+; The box is one tile big, so checking its four corners is enough.
+; Keeps all registers.
+box_solid:
+        push    ax
+        push    bx
+        call    is_solid                ; top left
+        jc      .done
+        add     ax, TILE - 1
+        call    is_solid                ; top right
+        jc      .done
+        add     bx, TILE - 1
+        call    is_solid                ; bottom right
+        jc      .done
+        sub     ax, TILE - 1
+        call    is_solid                ; bottom left
+.done:
+        pop     bx
+        pop     ax
+        ret
+
+; update_camera: keep the player in the middle, but don't go past the ends
+update_camera:
+        mov     ax, [player_x]
+        sub     ax, (SCREEN_W - TILE) / 2
+        jge     .left_ok
+        xor     ax, ax
+.left_ok:
+        cmp     ax, WORLD_W - SCREEN_W
+        jle     .right_ok
+        mov     ax, WORLD_W - SCREEN_W
+.right_ok:
+        mov     [camera_x], ax
+        ret
+
+; set_draw_pos: aim the `part` macro at world position (AX, BX)
+set_draw_pos:
+        sub     ax, [camera_x]
+        mov     [draw_x], ax
+        mov     [draw_y], bx
+        ret
+
+; draw_level: draw the tiles that are on screen (about 21 columns of 60)
+draw_level:
+        mov     word [row], 0
+.next_row:
+        mov     ax, [camera_x]
+        shr     ax, 4
+        mov     [col], ax               ; first column on screen
+.next_col:
+        imul    di, [row], LEVEL_W
+        add     di, [col]
+        mov     ax, [col]
+        shl     ax, 4
+        mov     bx, [row]
+        shl     bx, 4
+        call    set_draw_pos
+        mov     al, '.'                 ; remember the tile above this one
+        cmp     word [row], 0
+        je      .top_row
+        mov     al, [level_map + di - LEVEL_W]
+.top_row:
+        mov     [above], al
+        mov     al, [level_map + di - 1] ; and the tiles to its left and right
+        mov     [left], al
+        mov     al, [level_map + di + 1]
+        mov     [right], al
+        mov     al, [level_map + di]
+        call    draw_tile
+
+        inc     word [col]
+        mov     ax, [col]
+        cmp     ax, LEVEL_W             ; end of the map?
+        jae     .row_done
+        shl     ax, 4
+        sub     ax, [camera_x]
+        cmp     ax, SCREEN_W            ; past the right edge of the screen?
+        jl      .next_col
+.row_done:
+        inc     word [row]
+        cmp     word [row], LEVEL_H
+        jb      .next_row
+
+        ; the map is 192 pixels tall, the screen 200: fill the strip below
+        rect    0, LEVEL_H * TILE, SCREEN_W, SCREEN_H - LEVEL_H * TILE, BROWN
+        ret
+
+; draw_tile: draw tile character AL at [draw_x], [draw_y]
+draw_tile:
+        cmp     al, '#'
+        je      .ground
+        cmp     al, 'B'
+        je      .island
+        cmp     al, 'T'
+        je      .flag
+        cmp     al, 'F'
+        je      .pole
+        ret
+.ground:
+        part    0, 0, TILE, TILE, BROWN
+        test    byte [col], 1           ; two dirt patterns, every other column
+        jnz     .dirt_b
+        part    12, 6, 2, 1, DIRT_LIGHT
+        part    6, 14, 2, 1, DIRT_LIGHT
+        jmp     .grass
+.dirt_b:
+        part    6, 6, 2, 1, DIRT_LIGHT
+        part    13, 14, 2, 1, DIRT_LIGHT
+.grass:
+        cmp     byte [above], '#'       ; grass only where nothing is on top
+        je      .done
+        part    0, 0, TILE, 4, GREEN
+        part    0, 0, TILE, 1, GRASS_LIGHT
+        part    2, 4, 3, 2, GREEN       ; grass hanging over the dirt
+        part    8, 4, 2, 1, GREEN
+        part    12, 4, 2, 2, GREEN
+        part    5, 1, 2, 1, GRASS_DARK  ; a few darker blades
+        part    11, 2, 2, 1, GRASS_DARK
+.done:
+        ret
+.island:                                ; a piece of a floating island
+        part    0, 4, TILE, 8, ROCK
+        part    4, 6, 3, 1, ROCK_LIGHT
+        part    0, 9, TILE, 3, ROCK_DARK
+        test    byte [col], 1           ; two jagged bottoms, every other column
+        jnz     .rock_b
+        part    2, 12, 11, 2, ROCK_DARK
+        part    5, 14, 4, 2, ROCK_DARK
+        jmp     .island_top
+.rock_b:
+        part    1, 12, 13, 2, ROCK_DARK
+        part    9, 14, 3, 1, ROCK_DARK
+.island_top:
+        part    0, 0, TILE, 5, LEAF     ; grass on top
+        part    0, 4, TILE, 1, LEAF_DARK
+        part    2, 0, 5, 1, LEAF_LIGHT
+        part    10, 1, 4, 1, LEAF_LIGHT
+        part    3, 5, 2, 5, LEAF_DARK   ; vines hanging down
+        part    11, 5, 1, 3, LEAF_DARK
+        ; round off the rock at both ends of the island (paint sky over the corners)
+        cmp     byte [left], 'B'
+        je      .right_end
+        part    0, 6, 2, 10, SKY
+        part    2, 10, 2, 6, SKY
+.right_end:
+        cmp     byte [right], 'B'
+        je      .done
+        part    14, 6, 2, 10, SKY
+        part    12, 10, 2, 6, SKY
+        ret
+.flag:
+        part    9, 2, 7, 6, LIME        ; the flag, then the pole below
+.pole:
+        part    7, 0, 2, TILE, GRAY
         ret
 
 ; ---------- data ----------
-dl_row          dw 0
-dl_col          dw 0
-dl_first        dw 0
-dl_last         dw 0
-
-level_map:
-        db "............................................................"      ; row 0   (top of the screen)
-        db "............................................................"      ; row 1
-        db "..........................................................T."      ; row 2
-        db "..........................................................F."      ; row 3
-        db "..........................................................F."      ; row 4
-        db "..........................BBBB............................F."      ; row 5
-        db "..........................................................F."      ; row 6
-        db ".......................................................#####"      ; row 7
-        db "..................BBBBB.................##...BBB......######"      ; row 8
-        db "..................................##....##...........#######"      ; row 9
-        db "............##....................##....##..........########"      ; row 10
-        db "############################################################"      ; row 11  (the floor)
-
-; Catch typos at build time: the map must be exactly LEVEL_W * LEVEL_H bytes.
-%if ($ - level_map) != (LEVEL_W * LEVEL_H)
-%error "level_map is not LEVEL_W x LEVEL_H characters - check every row has LEVEL_W"
-%endif
+row         dw 0
+col         dw 0
+above       db 0                        ; the tiles around the one being drawn
+left        db 0
+right       db 0

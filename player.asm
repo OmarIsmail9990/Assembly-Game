@@ -1,224 +1,173 @@
 ; ============================================================
-; player.asm -- movement, gravity, jumping, tile collision
+; player.asm -- walking, jumping, gravity, dying
 ;
-; Position and speed:
-;   player_x   = whole pixels
-;   player_y   = FIXED POINT, 6 fractional bits (pixels * 64)
-;   player_vy  = fixed point too (pixels per frame * 64)
-;   y_in_pixels = player_y >> 6
+; player_x is in pixels. player_y and player_vy are in 1/64 pixels,
+; so gravity can add a fraction of a pixel per frame and jumps look
+; smooth.  Pixel y = player_y >> FRAC.
 ;
-; COLLISION STRATEGY: move on ONE axis at a time.
-;   1. Try the horizontal move. If the new box overlaps a solid tile,
-;      push the player back flush against that tile.
-;   2. Then try the vertical move and do the same.
-; Handling the axes separately is what lets you slide along a wall
-; or land on a platform without sticking to it.
-;
-; The player box is exactly one tile (16x16), so testing its four
-; corners is enough to detect any overlap.
+; Moving is done one pixel at a time: if the next pixel would put the
+; player inside a wall, he stops there. That is all the collision
+; handling there is.
 ; ============================================================
 
-FRAC_BITS       equ 6
-MOVE_SPEED      equ 6                       ; pixels per frame (was 4, originally 2)
-GRAVITY         equ 24                      ; added to vy every frame (~0.38 px)
-JUMP_VEL        equ -544                    ; initial upward speed (~8.5 px)
-MAX_FALL        equ 640                     ; terminal velocity (10 px/frame)
-START_X         equ 40
-START_Y         equ 160                     ; pixels: standing on the floor
+FRAC         equ 6                      ; 6 fraction bits = 1/64 pixels
+SPEED        equ 6                      ; pixels per frame
+GRAVITY      equ 24                     ; added to player_vy every frame
+JUMP_VEL     equ -544
+MAX_FALL     equ 640                    ; fastest fall: 10 pixels per frame
+DEATH_FRAMES equ 100                    ; length of the death animation
+DEATH_VEL    equ -380                   ; how hard he jumps when dying
 
-DEATH_FRAMES    equ 100                     ; length of the death animation
-DEATH_VEL       equ -380                    ; how hard he is thrown upward
-
-; reset_game: put everything back to the start of the level
-; (Score and coins reset too, so you can't farm points by dying.)
-reset_game:
-        call    init_player
-        call    init_enemies
-        call    init_coins
-        mov     word [score], 0
-        mov     byte [game_won], 0
-        ret
-
-; kill_player: start the death animation (called when an enemy hurts us)
-kill_player:
-        mov     word [death_timer], DEATH_FRAMES
-        mov     word [player_vy], DEATH_VEL
-        mov     byte [on_ground], 0
-        ret
-
-; init_player: starting position
-init_player:
-        mov     word [death_timer], 0
-        mov     word [player_x], START_X
-        mov     word [player_y], START_Y << FRAC_BITS
-        mov     word [player_vy], 0
-        mov     byte [on_ground], 1
-        ret
-
-; ------------------------------------------------------------
-; box_hits_solid: does a player-sized box at (AX, BX) overlap a solid tile?
-; In:  AX = left edge (pixels), BX = top edge (pixels)
-; Out: carry SET = overlapping something solid.  Registers preserved.
-; ------------------------------------------------------------
-box_hits_solid:
-        push    ax
-        push    bx
-        call    is_solid                ; top-left corner
-        jc      .done
-        add     ax, PLAYER_W - 1
-        call    is_solid                ; top-right
-        jc      .done
-        add     bx, PLAYER_H - 1
-        call    is_solid                ; bottom-right
-        jc      .done
-        sub     ax, PLAYER_W - 1
-        call    is_solid                ; bottom-left
-.done:
-        pop     bx                      ; POP keeps the carry flag intact
-        pop     ax
-        ret
-
-; ------------------------------------------------------------
-; update_player: one frame of input + physics
-; ------------------------------------------------------------
-update_player:
-        ; ===== 0. dying? =====
-        ; While the death timer runs the player ignores input and ignores
-        ; the level: he just flies up, then falls out of the bottom of the
-        ; screen. When the timer hits zero the whole level restarts.
-        cmp     word [death_timer], 0
-        je      .alive
-        mov     ax, [player_vy]
-        add     ax, GRAVITY
-        cmp     ax, MAX_FALL
-        jle     .dead_fall_ok
-        mov     ax, MAX_FALL
-.dead_fall_ok:
-        mov     [player_vy], ax
-        add     [player_y], ax
-        dec     word [death_timer]
-        jnz     .still_dead
-        call    reset_game
-.still_dead:
-        ret
-
-.alive:
-        ; ===== 1. horizontal movement =====
-        xor     cx, cx                  ; CX = how far we want to move
-        cmp     byte [keys + KEY_LEFT], 0
-        je      .no_left
-        sub     cx, MOVE_SPEED
-.no_left:
-        cmp     byte [keys + KEY_RIGHT], 0
-        je      .no_right
-        add     cx, MOVE_SPEED
-.no_right:
-        test    cx, cx
-        jz      .vertical               ; not moving sideways
-
+; player_box: AX = player x, BX = player y, both in pixels
+player_box:
         mov     ax, [player_x]
-        add     ax, cx                  ; AX = proposed new x
         mov     bx, [player_y]
-        sar     bx, FRAC_BITS           ; BX = current y in pixels
-        call    box_hits_solid
-        jnc     .x_free
+        sar     bx, FRAC
+        ret
 
-        ; We hit a wall. Snap flush against the tile we ran into.
-        test    cx, cx
-        js      .snap_left
-        add     ax, PLAYER_W - 1        ; moving right: look at the right edge
-        sar     ax, 4                   ; tile column we are inside
-        shl     ax, 4                   ; its left edge in pixels
-        sub     ax, PLAYER_W            ; stand just to the left of it
-        jmp     .x_free
-.snap_left:
-        sar     ax, 4                   ; tile column of our left edge
-        inc     ax                      ; the column to its right...
-        shl     ax, 4                   ; ...starts here: stand just right of the wall
-.x_free:
-        mov     [player_x], ax
+; update_player: one frame of player movement
+update_player:
+        cmp     word [death_timer], 0
+        jne     .dying
 
-        ; ===== 2. jump (only when standing on something) =====
-.vertical:
-        cmp     byte [on_ground], 0
+        xor     cx, cx                  ; CX = sideways move
+        cmp     byte [keys + KEY_LEFT], 0
+        je      .not_left
+        sub     cx, SPEED
+.not_left:
+        cmp     byte [keys + KEY_RIGHT], 0
+        je      .not_right
+        add     cx, SPEED
+.not_right:
+        call    move_x
+
+        cmp     byte [on_ground], 0     ; jump only when standing on something
         je      .no_jump
         cmp     byte [keys + KEY_SPACE], 0
         je      .no_jump
         mov     word [player_vy], JUMP_VEL
 .no_jump:
+        call    add_gravity
+        call    move_y
 
-        ; ===== 3. gravity, capped at MAX_FALL =====
-        mov     ax, [player_vy]
-        add     ax, GRAVITY
-        cmp     ax, MAX_FALL
-        jle     .fall_ok
-        mov     ax, MAX_FALL
-.fall_ok:
-        mov     [player_vy], ax
-
-        ; ===== 4. vertical movement + collision =====
-        add     ax, [player_y]
-        mov     [player_y], ax          ; tentatively accept the move
-        mov     bx, ax
-        sar     bx, FRAC_BITS           ; BX = new y in pixels
-        mov     ax, [player_x]
-        call    box_hits_solid
-        jnc     .check_ground
-
-        cmp     word [player_vy], 0
-        jl      .hit_ceiling
-
-        ; --- falling: land on top of the tile below ---
-        add     bx, PLAYER_H - 1        ; y of our feet
-        sar     bx, 4                   ; tile row our feet are in
-        shl     bx, 4                   ; top of that row in pixels
-        sub     bx, PLAYER_H            ; our top edge so the feet touch it
-        shl     bx, FRAC_BITS           ; back to fixed point
-        mov     [player_y], bx
-        mov     word [player_vy], 0
-        jmp     .check_ground
-
-.hit_ceiling:                           ; --- rising: bonk the head ---
-        sar     bx, 4                   ; tile row of our head
-        inc     bx                      ; the row below it...
-        shl     bx, 4                   ; ...starts here
-        shl     bx, FRAC_BITS
-        mov     [player_y], bx
-        mov     word [player_vy], 0
-
-        ; ===== 5. are we standing on something? =====
-        ; Probe 1 pixel below the feet. We can't rely on the landing code
-        ; alone: gravity moves us a fraction of a pixel each frame, so on
-        ; most frames we are "floating" a hair above the floor.
-.check_ground:
+        ; standing = not going up, and something solid one pixel below
         mov     byte [on_ground], 0
         cmp     word [player_vy], 0
-        jl      .done                   ; moving up: certainly not grounded
-        mov     bx, [player_y]
-        sar     bx, FRAC_BITS
-        inc     bx                      ; one pixel lower
-        mov     ax, [player_x]
-        call    box_hits_solid
+        jl      .done
+        call    player_box
+        inc     bx
+        call    box_solid
         jnc     .done
         mov     byte [on_ground], 1
 .done:
         ret
 
-; draw_player: red square at the current position
-draw_player:
-        mov     ax, [player_x]
-        sub     ax, [camera_x]          ; world x -> screen x
-        mov     bx, [player_y]
-        sar     bx, FRAC_BITS           ; fixed point -> whole pixels
-        mov     cx, PLAYER_W
-        mov     dx, PLAYER_H
-        mov     si, COL_PLAYER
-        call    fill_rect
+.dying:                                 ; fly up and fall off the screen,
+        call    add_gravity             ; going through everything
+        mov     ax, [player_vy]
+        add     [player_y], ax
+        dec     word [death_timer]
+        jnz     .done
+        jmp     reset_game
+
+; add_gravity: speed up the fall, up to MAX_FALL
+add_gravity:
+        mov     ax, [player_vy]
+        add     ax, GRAVITY
+        cmp     ax, MAX_FALL
+        jle     .ok
+        mov     ax, MAX_FALL
+.ok:
+        mov     [player_vy], ax
         ret
 
-; ---------- data ----------
-player_x        dw 0
-player_y        dw 0
-player_vy       dw 0
-on_ground       db 0
-death_timer     dw 0                        ; 0 = alive, else frames of dying left
+; move_x: move CX pixels sideways (negative = left), stopping at walls
+move_x:
+        call    player_box
+.step:
+        test    cx, cx
+        jz      .done
+        mov     dx, 1                   ; DX = one pixel in the right direction
+        jg      .go
+        neg     dx
+.go:
+        add     ax, dx
+        call    box_solid
+        jc      .blocked
+        sub     cx, dx
+        jmp     .step
+.blocked:
+        sub     ax, dx                  ; step back out of the wall
+.done:
+        mov     [player_x], ax
+        ret
+
+; move_y: move by player_vy, stopping at floors and ceilings
+move_y:
+        call    player_box
+        mov     cx, [player_y]
+        add     cx, [player_vy]
+        sar     cx, FRAC
+        sub     cx, bx                  ; CX = whole pixels to move
+.step:
+        test    cx, cx
+        jz      .free
+        mov     dx, 1
+        jg      .go
+        neg     dx
+.go:
+        add     bx, dx
+        call    box_solid
+        jc      .blocked
+        sub     cx, dx
+        jmp     .step
+.free:                                  ; nothing in the way: keep the fraction
+        mov     ax, [player_vy]
+        add     [player_y], ax
+        ret
+.blocked:                               ; landed or bumped the head
+        sub     bx, dx
+        shl     bx, FRAC
+        mov     [player_y], bx
+        mov     word [player_vy], 0
+        ret
+
+; draw_player: the hero picture, centered in the player's 16x16 box
+draw_player:
+        call    player_box
+        sub     ax, [camera_x]
+        add     ax, (TILE - HERO_W) / 2
+        add     bx, TILE - HERO_H       ; feet on the bottom of the box
+        mov     si, hero
+        mov     cl, HERO_W
+        mov     ch, HERO_H
+        jmp     draw_picture
+
+; ---------- the hero, one character per pixel ----------
+; .  see-through      K  black outline
+; s  skin shadow      S  skin      L  light skin
+; r  dark red         R  red
+; (Each letter is also the palette slot its color goes in: see
+;  picture_colors in screen.asm.)
+HERO_W  equ 11
+HERO_H  equ 15
+hero:
+        db "..KKKKKKK.."
+        db ".KsSLLLLLK."
+        db "KsSLKLLKLLK"
+        db "KsSLKLLKLLK"
+        db "KsSLKLLKLLK"
+        db "KsSSLLLLLLK"
+        db "KssSSSSSSSK"
+        db "KKsssssssKK"
+        db ".KKKKKKKKK."
+        db ".KrRRRRRRK."
+        db ".KrRRRRRRK."
+        db ".KrRRRRRRK."
+        db ".KrRrrrRRK."
+        db ".KrrKKKrrK."
+        db ".KKKK.KKKK."
+
+%if $ - hero != HERO_W * HERO_H
+%error "every row of hero must have HERO_W characters"
+%endif

@@ -5,7 +5,7 @@ Run, jump and scroll through a three-screen-wide tile level: collect coins, stom
 the walking enemies and reach the flag at the far end to win.
 
 No game engine, no libraries, no C — just hand-written NASM that talks straight to
-VGA memory and the keyboard interrupt. The whole game is about **1,200 lines** in a
+VGA memory and the keyboard interrupt. The whole game is about **860 lines** in a
 single 16-bit DOS `.COM` file.
 
 ## Screenshots
@@ -62,39 +62,41 @@ Because it is a `.COM` program, everything lives in **one 64 KB segment** where
 `CS = DS = ES = SS`. Video RAM is the only thing outside it — plus a hidden
 64 KB **back buffer** right after our segment.
 
-- **Double buffering** — the game never draws to the screen directly. It renders
-  into the back buffer, waits for the VGA vertical retrace (`wait_vsync`), then
-  copies the whole frame to video memory in one `rep movsw`.
-- **Clipped rectangles** — every sprite, tile and HUD glyph is a call to
-  `fill_rect`, which clips on all four screen edges so tiles can scroll in/out
-  and objects can fall off the bottom safely.
-- **Fixed-point physics** — the player's vertical position and velocity use
-  6 fractional bits (`pixels * 64`) so gravity and jumps feel smooth rather than
-  snapping to whole pixels.
-- **Per-axis collision** — horizontal and vertical movement are resolved
-  separately, which is what lets the player slide along walls and land cleanly on
-  platforms. The 16×16 box is one tile wide, so testing its four corners is enough.
-- **Scrolling camera** — keeps the player centered but clamps at both ends of the
-  level so nothing outside the map is ever shown.
+- **Double buffering** — the game never draws to the screen directly. It draws
+  into the back buffer, waits for the screen refresh, then copies the whole frame
+  to video memory in one `rep movsw` (`show_buffer`).
+- **Everything is rectangles** — every tile, sprite and letter is a call to
+  `fill_rect`, which cuts rectangles to fit the screen. The `part` macro draws a
+  rectangle relative to the thing being drawn, e.g. an enemy is three lines:
+  `part 0,0,16,16,MAGENTA` plus two eyes.
+- **Fixed-point physics** — the player's y position and speed are in 1/64 pixels,
+  so gravity can add a fraction of a pixel each frame and jumps feel smooth.
+- **Pixel-by-pixel movement** — the player moves one pixel at a time and stops
+  as soon as the next pixel would be inside a wall. That one rule handles walls,
+  landing and bumping your head.
+- **Restart by copying** — all the game state (player, score, enemies, coins) sits
+  in one block of memory. At startup it is copied aside; restarting copies it back.
+- **Scrolling camera** — keeps the player centered but stops at both ends of the
+  level.
 - **Interrupt-driven keyboard** — the BIOS only reports one key at a time, which
   can't handle holding → and tapping SPACE. The game hooks `INT 9` and keeps a
   `keys[scancode]` table, so any combination of held keys works.
-- **Bitmap font** — every glyph is a tiny 3×5 pixel grid, scaled on the fly, used
-  for both the small score readout and the big "YOU WIN" banner.
+- **Text-art hero** — the main character is an 11×15 picture written as text
+  in `player.asm`, one letter per pixel. Each letter doubles as its palette slot,
+  and the game loads the hero's six colors into those slots at startup.
+- **BIOS font** — text ("YOU WIN" and the score) is drawn from the 8×8 font built
+  into the VGA BIOS, scaled up as needed.
 
 ## Project layout
 
 | File | Responsibility |
 | --- | --- |
-| `main.asm` | Entry point, constants, and the main game loop (includes the rest) |
-| `video.asm` | Back buffer, `fill_rect`, vsync wait, buffer flip |
-| `input.asm` | Custom `INT 9` handler and the `keys[]` table |
-| `camera.asm` | Scrolling camera that follows the player |
-| `level.asm` | The tile map, tile drawing and tile collision queries |
-| `player.asm` | Input, gravity, jumping and fixed-point tile collision |
-| `enemy.asm` | Walking enemies, stomp/hurt detection and their rendering |
-| `items.asm` | Coins, scoring and the goal flag |
-| `hud.asm` | Bitmap font, score display and the win banner |
+| `main.asm` | Constants, the game loop, restarting, the score/win text, and all game state (including the enemy and coin tables) |
+| `screen.asm` | Back buffer, `fill_rect`, text drawing, showing the frame |
+| `keyboard.asm` | Custom `INT 9` handler and the `keys[]` table |
+| `level.asm` | The tile map, tile queries, drawing the level, the camera |
+| `player.asm` | Walking, jumping, gravity and dying |
+| `objects.asm` | Enemies, coins and the goal flag |
 
 ## Editing the level
 
@@ -111,8 +113,8 @@ F   body of the goal flag pole
 
 An assembly-time assertion checks the map is exactly 60×12 characters, so a typo
 fails the build instead of producing a broken level. Coins (`coin col, row`) and
-enemies (`dw x, y, dir, alive`) have their own readable tables in `items.asm` and
-`enemy.asm`.
+enemies (`dw x, y, dir, alive`) are listed at the bottom of `main.asm`; add or
+remove lines freely, no counts to update.
 
 ## Palette
 
