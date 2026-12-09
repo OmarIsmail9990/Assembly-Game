@@ -100,10 +100,12 @@ game_loop:
         call    reset_game
 
 .draw:
+        call    update_sound
         call    draw_frame
         cmp     byte [keys + KEY_ESC], 0
         je      game_loop
 
+        call    sound_off
         call    keyboard_off
         mov     ax, 0003h               ; back to text mode
         int     10h
@@ -121,6 +123,7 @@ reset_game:
 ; draw_frame: draw everything back to front, then show it
 draw_frame:
         call    clear_buffer
+        call    draw_clouds
         call    draw_level
         call    draw_coins
         call    draw_enemies
@@ -163,6 +166,7 @@ draw_score:
 %include "level.asm"
 %include "player.asm"
 %include "objects.asm"
+%include "sound.asm"
 
 ; ---------- data ----------
 win_text    db "YOU WIN", 0

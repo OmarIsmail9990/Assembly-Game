@@ -121,7 +121,8 @@ check_enemies:
 .hurt:
         mov     word [death_timer], DEATH_FRAMES
         mov     word [player_vy], DEATH_VEL
-        ret
+        mov     si, lose_sound
+        jmp     play_sound
 
 ; draw_enemies: each enemy's goblin picture
 draw_enemies:
@@ -155,6 +156,8 @@ check_coins:
         jnc     .skip
         mov     word [di + COIN.alive], 0
         add     word [score], COIN_SCORE
+        mov     si, coin_sound
+        call    play_sound
 .skip:
         add     di, COIN_size
         cmp     di, coins_end
@@ -234,5 +237,7 @@ check_goal:
         jne     .done
 .win:
         mov     byte [won], 1
+        mov     si, win_sound
+        call    play_sound
 .done:
         ret

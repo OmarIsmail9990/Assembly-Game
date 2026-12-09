@@ -225,7 +225,36 @@ draw_tile:
         part    7, 0, 2, TILE, GRAY
         ret
 
+; draw_clouds: white clouds that move at half speed, so they look far away
+draw_clouds:
+        mov     di, clouds
+.next:
+        mov     ax, [camera_x]
+        shr     ax, 1                   ; half the camera's movement
+        neg     ax
+        add     ax, [di]
+        mov     [draw_x], ax
+        mov     ax, [di + 2]
+        mov     [draw_y], ax
+        part    0, 6, 32, 6, WHITE      ; flat bottom
+        part    5, 2, 12, 6, WHITE      ; small puff
+        part    15, 0, 12, 8, WHITE     ; bigger puff
+        add     di, 4
+        cmp     di, clouds_end
+        jb      .next
+        ret
+
 ; ---------- data ----------
+; clouds: x, y
+clouds:
+        dw  30, 24
+        dw 150, 44
+        dw 260, 16
+        dw 380, 36
+        dw 500, 20
+        dw 610, 42
+clouds_end:
+
 row         dw 0
 col         dw 0
 above       db 0                        ; the tiles around the one being drawn
